@@ -165,6 +165,7 @@ func (b *backend) stop() {
 type state struct {
 	backend    string
 	args       []string
+	language   string
 	rootURI    string
 	initParams json.RawMessage
 	mu         sync.Mutex
@@ -236,7 +237,7 @@ func (s *state) handleRevision(m *message) {
 	uri := p.TextDocument.URI
 	fmt.Fprintf(os.Stderr, "[proxy] didOpen uri=%s textlen=%d position=%s\n", uri, len(p.Text), string(p.Position))
 	_ = rev.notify("textDocument/didOpen", map[string]any{
-		"textDocument": map[string]any{"uri": uri, "languageId": "go", "version": 1, "text": p.Text},
+		"textDocument": map[string]any{"uri": uri, "languageId": s.language, "version": 1, "text": p.Text},
 	})
 	resp, err := rev.request("textDocument/definition", map[string]any{
 		"textDocument": map[string]any{"uri": uri},
@@ -285,9 +286,10 @@ func (s *state) respondRaw(id json.RawMessage, result json.RawMessage, errRaw js
 func main() {
 	backend := flag.String("backend", "", "path to the real language server")
 	args := flag.String("args", "", "space-separated arguments for the backend")
+	language := flag.String("language", "go", "languageId for the revision document")
 	flag.Parse()
 	if *backend == "" {
-		fmt.Fprintln(os.Stderr, "usage: lsp-proxy -backend <command> [-args <args>]")
+		fmt.Fprintln(os.Stderr, "usage: lsp-proxy -backend <command> [-args <args>] [-language <id>]")
 		os.Exit(2)
 	}
 	backendArgs := []string{}
@@ -299,7 +301,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	s := &state{backend: *backend, args: backendArgs}
+	s := &state{backend: *backend, args: backendArgs, language: *language}
 
 	go func() {
 		for {
