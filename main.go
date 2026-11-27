@@ -497,7 +497,7 @@ func (s *state) runRevision(r *run, key, uri string, position json.RawMessage, h
 
 	start := time.Now()
 	s.docMu.Lock()
-	d, open := s.docs[uri]
+	_, open := s.docs[uri]
 	s.docMu.Unlock()
 
 	logf("revision start uri=%s head_len=%d open=%v", uri, len(head), open)
