@@ -283,7 +283,6 @@ func main() {
 
 	// Session B: revision analysis only. Its responses and requests are ours to
 	// answer; its notifications (diagnostics, progress, logs) go nowhere.
-	var clientMu sync.Mutex
 	go func() {
 		r := bufio.NewReader(connB)
 		for {
@@ -360,7 +359,6 @@ func main() {
 				continue
 			}
 			go func(id json.RawMessage, p revisionParams) {
-				p := p
 				sum := sha256.Sum256([]byte(p.TextDocument.URI + "|" + string(p.Position) + "|" + p.Text))
 				key := hex.EncodeToString(sum[:])
 
