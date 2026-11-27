@@ -185,7 +185,7 @@ func (s *state) ensureRevision() *backend {
 	if root == "" {
 		root = "file:///tmp"
 	}
-	_, err = rev.request("initialize", map[string]any{
+	initResp, err := rev.request("initialize", map[string]any{
 		"processId": os.Getpid(),
 		"rootUri":   root,
 		"capabilities": map[string]any{
@@ -194,6 +194,7 @@ func (s *state) ensureRevision() *backend {
 		},
 		"workspaceFolders": []any{map[string]any{"uri": root, "name": "proxy"}},
 	})
+	fmt.Fprintf(os.Stderr, "[proxy] revision init root=%s resp=%s err=%v\n", root, string(initResp), err)
 	if err != nil {
 		rev.stop()
 		return nil
@@ -223,6 +224,7 @@ func (s *state) handleRevision(m *message) {
 		return
 	}
 	uri := p.TextDocument.URI
+	fmt.Fprintf(os.Stderr, "[proxy] didOpen uri=%s textlen=%d position=%s\n", uri, len(p.Text), string(p.Position))
 	_ = rev.notify("textDocument/didOpen", map[string]any{
 		"textDocument": map[string]any{"uri": uri, "languageId": "go", "version": 1, "text": p.Text},
 	})
@@ -230,6 +232,7 @@ func (s *state) handleRevision(m *message) {
 		"textDocument": map[string]any{"uri": uri},
 		"position":     p.Position,
 	})
+	fmt.Fprintf(os.Stderr, "[proxy] definition resp=%s err=%v\n", string(resp), err)
 	if err != nil {
 		s.respond(m.id, nil, err.Error())
 		return
