@@ -163,12 +163,13 @@ func (b *backend) stop() {
 }
 
 type state struct {
-	backend  string
-	args     []string
-	rootURI  string
-	mu       sync.Mutex
-	rev      *backend
-	clientMu sync.Mutex
+	backend    string
+	args       []string
+	rootURI    string
+	initParams json.RawMessage
+	mu         sync.Mutex
+	rev        *backend
+	clientMu   sync.Mutex
 }
 
 func (s *state) ensureRevision() *backend {
@@ -185,15 +186,20 @@ func (s *state) ensureRevision() *backend {
 	if root == "" {
 		root = "file:///tmp"
 	}
-	initResp, err := rev.request("initialize", map[string]any{
-		"processId": os.Getpid(),
-		"rootUri":   root,
-		"capabilities": map[string]any{
-			"textDocument": map[string]any{"definition": map[string]any{"linkSupport": false}},
-			"workspace":    map[string]any{"configuration": true, "workspaceFolders": true},
-		},
-		"workspaceFolders": []any{map[string]any{"uri": root, "name": "proxy"}},
-	})
+	var initResp json.RawMessage
+	if len(s.initParams) > 0 {
+		initResp, err = rev.request("initialize", json.RawMessage(s.initParams))
+	} else {
+		initResp, err = rev.request("initialize", map[string]any{
+			"processId": os.Getpid(),
+			"rootUri":   root,
+			"capabilities": map[string]any{
+				"textDocument": map[string]any{"definition": map[string]any{"linkSupport": false}},
+				"workspace":    map[string]any{"configuration": true, "workspaceFolders": true},
+			},
+			"workspaceFolders": []any{map[string]any{"uri": root, "name": "proxy"}},
+		})
+	}
 	fmt.Fprintf(os.Stderr, "[proxy] revision init root=%s resp=%s err=%v\n", root, string(initResp), err)
 	if err != nil {
 		rev.stop()
@@ -315,13 +321,16 @@ func main() {
 		}
 		if m.method == "initialize" {
 			var req struct {
-				Params struct {
-					RootURI string `json:"rootUri"`
-				} `json:"params"`
+				Params json.RawMessage `json:"params"`
 			}
 			_ = json.Unmarshal(m.raw, &req)
-			fmt.Fprintf(os.Stderr, "[proxy] initialize root=%s\n", req.Params.RootURI)
-			s.rootURI = req.Params.RootURI
+			s.initParams = req.Params
+			var params struct {
+				RootURI string `json:"rootUri"`
+			}
+			_ = json.Unmarshal(req.Params, &params)
+			fmt.Fprintf(os.Stderr, "[proxy] initialize root=%s\n", params.RootURI)
+			s.rootURI = params.RootURI
 		}
 		if m.method == "openidea/revisionDefinition" {
 			go s.handleRevision(m)
