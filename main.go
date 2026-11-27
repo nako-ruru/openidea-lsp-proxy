@@ -213,12 +213,15 @@ type revisionParams struct {
 }
 
 func (s *state) handleRevision(m *message) {
-	fmt.Fprintf(os.Stderr, "[proxy] revision raw=%s\n", string(m.raw))
-	var p revisionParams
-	if err := json.Unmarshal(m.raw, &p); err != nil {
+	var req struct {
+		Params revisionParams `json:"params"`
+	}
+	if err := json.Unmarshal(m.raw, &req); err != nil {
 		s.respond(m.id, nil, err.Error())
 		return
 	}
+	p := req.Params
+	fmt.Fprintf(os.Stderr, "[proxy] revision uri=%s textlen=%d position=%s\n", p.TextDocument.URI, len(p.Text), string(p.Position))
 	rev := s.ensureRevision()
 	if rev == nil {
 		s.respond(m.id, nil, "proxy: failed to start revision backend")
@@ -311,12 +314,14 @@ func main() {
 			break
 		}
 		if m.method == "initialize" {
-			var init struct {
-				RootURI string `json:"rootUri"`
+			var req struct {
+				Params struct {
+					RootURI string `json:"rootUri"`
+				} `json:"params"`
 			}
-			_ = json.Unmarshal(m.raw, &init)
-			fmt.Fprintf(os.Stderr, "[proxy] initialize raw=%s root=%s\n", string(m.raw), init.RootURI)
-			s.rootURI = init.RootURI
+			_ = json.Unmarshal(m.raw, &req)
+			fmt.Fprintf(os.Stderr, "[proxy] initialize root=%s\n", req.Params.RootURI)
+			s.rootURI = req.Params.RootURI
 		}
 		if m.method == "openidea/revisionDefinition" {
 			go s.handleRevision(m)
