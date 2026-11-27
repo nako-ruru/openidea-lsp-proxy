@@ -213,6 +213,7 @@ type revisionParams struct {
 }
 
 func (s *state) handleRevision(m *message) {
+	fmt.Fprintf(os.Stderr, "[proxy] revision raw=%s\n", string(m.raw))
 	var p revisionParams
 	if err := json.Unmarshal(m.raw, &p); err != nil {
 		s.respond(m.id, nil, err.Error())
@@ -314,6 +315,7 @@ func main() {
 				RootURI string `json:"rootUri"`
 			}
 			_ = json.Unmarshal(m.raw, &init)
+			fmt.Fprintf(os.Stderr, "[proxy] initialize raw=%s root=%s\n", string(m.raw), init.RootURI)
 			s.rootURI = init.RootURI
 		}
 		if m.method == "openidea/revisionDefinition" {
