@@ -19,4 +19,5 @@ jobs:
           tag_name: lsp-proxy
           name: LSP proxy spike
           prerelease: true
+          overwrite_files: true
           files: lsp-proxy.exe
