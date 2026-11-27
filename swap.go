@@ -325,14 +325,6 @@ func (s *swapState) reply(id json.RawMessage, result any, errText string) {
 	s.replyRaw(id, marshal(result), nil)
 }
 
-type revisionParams struct {
-	TextDocument struct {
-		URI string `json:"uri"`
-	} `json:"textDocument"`
-	Position json.RawMessage `json:"position"`
-	Text     string          `json:"text"`
-}
-
 // handleRevision swaps the backend's document to the revision text, asks for
 // the definition, and always restores the working copy before returning.
 func (s *swapState) handleRevision(id json.RawMessage, p revisionParams) {
