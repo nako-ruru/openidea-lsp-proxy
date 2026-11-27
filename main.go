@@ -407,6 +407,21 @@ func (s *state) forget(m *message) {
 	s.docMu.Unlock()
 }
 
+type pos struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+
+type rng struct {
+	Start pos `json:"start"`
+	End   pos `json:"end"`
+}
+
+type change struct {
+	Range *rng   `json:"range"`
+	Text  string `json:"text"`
+}
+
 func offsetFor(u []uint16, p pos) int {
 	line, i := 0, 0
 	for ; i < len(u) && line < p.Line; i++ {
