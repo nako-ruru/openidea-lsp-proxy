@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +68,23 @@ func marshal(v any) []byte {
 		return []byte("{}")
 	}
 	return b
+}
+
+var logMu sync.Mutex
+
+func logf(format string, args ...any) {
+	dir := os.Getenv("TEMP")
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "lsp-proxy.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	logMu.Lock()
+	defer logMu.Unlock()
+	fmt.Fprintf(f, "%s %s\n", time.Now().Format("15:04:05.000"), fmt.Sprintf(format, args...))
 }
 
 type primary struct {
@@ -340,22 +358,27 @@ func (s *state) handleRevision(m *message) {
 		s.p.supMu.Unlock()
 	}(uri)
 
-	// Swap the primary server's document to HEAD.
-	_ = s.p.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uri}})
-	_ = s.p.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
-		"uri": uri, "languageId": "go", "version": 1, "text": p.Text,
-	}})
+	// Swap the primary server's document to HEAD with a full-text didChange.
+	start := time.Now()
+	logf("revision start uri=%s head_len=%d", uri, len(p.Text))
+	_ = s.p.notify("textDocument/didChange", map[string]any{
+		"textDocument":  map[string]any{"uri": uri, "version": d.version + 1},
+		"contentChanges": []any{map[string]any{"text": p.Text}},
+	})
+	logf("HEAD didChange sent %.1fms", time.Since(start).Seconds()*1000)
 
 	resp, err := s.p.request("textDocument/definition", map[string]any{
 		"textDocument": map[string]any{"uri": uri},
 		"position":     p.Position,
 	})
+	logf("definition returned %.1fms err=%v", time.Since(start).Seconds()*1000, err)
 
 	// Restore the working copy.
-	_ = s.p.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uri}})
-	_ = s.p.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
-		"uri": uri, "languageId": "go", "version": d.version, "text": d.text,
-	}})
+	_ = s.p.notify("textDocument/didChange", map[string]any{
+		"textDocument":  map[string]any{"uri": uri, "version": d.version + 2},
+		"contentChanges": []any{map[string]any{"text": d.text}},
+	})
+	logf("restore sent %.1fms", time.Since(start).Seconds()*1000)
 	s.docMu.Lock()
 	s.docs[uri] = d
 	s.docMu.Unlock()
