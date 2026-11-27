@@ -261,9 +261,10 @@ func main() {
 	args := flag.String("args", "", "space-separated arguments for the backend")
 	language := flag.String("language", "go", "languageId for revision documents")
 	passthrough := flag.Bool("passthrough", false, "forward everything to one backend; the server answers the revision request itself")
+	swap := flag.Bool("swap", false, "one backend; the proxy swaps its document for revision requests")
 	flag.Parse()
 	if *backend == "" {
-		fmt.Fprintln(os.Stderr, "usage: lsp-proxy -backend <command> [-args <args>] [-language <id>] [-passthrough]")
+		fmt.Fprintln(os.Stderr, "usage: lsp-proxy -backend <command> [-args <args>] [-language <id>] [-passthrough | -swap]")
 		os.Exit(2)
 	}
 	backendArgs := []string{}
@@ -273,6 +274,10 @@ func main() {
 
 	if *passthrough {
 		runPassthrough(*backend, backendArgs)
+		return
+	}
+	if *swap {
+		runSwap(*backend, backendArgs, *language)
 		return
 	}
 
