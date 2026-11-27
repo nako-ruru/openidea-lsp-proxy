@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 )
 
 type message struct {
@@ -68,16 +69,21 @@ func marshal(v any) []byte {
 	return b
 }
 
-type backend struct {
-	cmd     *exec.Cmd
-	in      io.WriteCloser
-	out     *bufio.Reader
-	mu      sync.Mutex
-	next    int
-	pending map[int]chan json.RawMessage
+type primary struct {
+	cmd       *exec.Cmd
+	in        io.WriteCloser
+	out       *bufio.Reader
+	sendMu    sync.Mutex
+	pendMu    sync.Mutex
+	pending   map[string]chan json.RawMessage
+	next      int
+	clientMu  *sync.Mutex
+	clientOut io.Writer
+	supMu     sync.Mutex
+	supURI    string
 }
 
-func startBackend(command string, args []string, internal bool) (*backend, error) {
+func startPrimary(command string, args []string, clientOut io.Writer, clientMu *sync.Mutex) (*primary, error) {
 	cmd := exec.Command(command, args...)
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -91,55 +97,70 @@ func startBackend(command string, args []string, internal bool) (*backend, error
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	b := &backend{cmd: cmd, in: in, out: bufio.NewReader(out), pending: make(map[int]chan json.RawMessage)}
-	if internal {
-		go b.readLoop()
-	}
-	return b, nil
+	p := &primary{cmd: cmd, in: in, out: bufio.NewReader(out), pending: make(map[string]chan json.RawMessage), clientOut: clientOut, clientMu: clientMu}
+	go p.readLoop()
+	return p, nil
 }
 
-func (b *backend) readLoop() {
+func (p *primary) readLoop() {
 	for {
-		m, err := readMessage(b.out)
+		m, err := readMessage(p.out)
 		if err != nil {
 			return
 		}
-		if len(m.method) > 0 && len(m.id) > 0 {
-			var result any
-			if m.method == "workspace/configuration" {
-				result = []any{map[string]any{}}
-			}
-			resp := marshal(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(m.id), "result": result})
-			b.mu.Lock()
-			_ = writeMessage(b.in, resp)
-			b.mu.Unlock()
-			continue
-		}
-		if len(m.id) > 0 && len(m.method) == 0 {
-			var id int
-			_ = json.Unmarshal(m.id, &id)
-			b.mu.Lock()
-			ch := b.pending[id]
-			delete(b.pending, id)
-			b.mu.Unlock()
-			if ch != nil {
-				ch <- m.raw
+		if len(m.method) == 0 && len(m.id) > 0 {
+			var id string
+			if json.Unmarshal(m.id, &id) == nil {
+				p.pendMu.Lock()
+				ch := p.pending[id]
+				delete(p.pending, id)
+				p.pendMu.Unlock()
+				if ch != nil {
+					ch <- m.raw
+					continue
+				}
 			}
 		}
-		// Notifications from the revision backend, including diagnostics, are dropped.
+		if m.method == "textDocument/publishDiagnostics" {
+			var params struct {
+				TextDocument struct {
+					URI string `json:"uri"`
+				} `json:"textDocument"`
+			}
+			_ = json.Unmarshal(m.raw, &params)
+			p.supMu.Lock()
+			sup := p.supURI
+			p.supMu.Unlock()
+			if sup != "" && params.TextDocument.URI == sup {
+				continue
+			}
+		}
+		p.clientMu.Lock()
+		_ = writeMessage(p.clientOut, m.raw)
+		p.clientMu.Unlock()
 	}
 }
 
-func (b *backend) request(method string, params any) (json.RawMessage, error) {
-	b.mu.Lock()
-	b.next++
-	id := b.next
-	raw := marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+func (p *primary) sendRaw(raw []byte) error {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	return writeMessage(p.in, raw)
+}
+
+func (p *primary) notify(method string, params any) error {
+	return p.sendRaw(marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params}))
+}
+
+func (p *primary) request(method string, params any) (json.RawMessage, error) {
+	p.pendMu.Lock()
+	p.next++
+	id := fmt.Sprintf("proxy-%d", p.next)
 	ch := make(chan json.RawMessage, 1)
-	b.pending[id] = ch
-	err := writeMessage(b.in, raw)
-	b.mu.Unlock()
-	if err != nil {
+	p.pending[id] = ch
+	p.pendMu.Unlock()
+
+	raw := marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	if err := p.sendRaw(raw); err != nil {
 		return nil, err
 	}
 	select {
@@ -150,64 +171,134 @@ func (b *backend) request(method string, params any) (json.RawMessage, error) {
 	}
 }
 
-func (b *backend) notify(method string, params any) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return writeMessage(b.in, marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params}))
+func (p *primary) stop() {
+	if p != nil && p.cmd != nil && p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
 }
 
-func (b *backend) stop() {
-	if b != nil && b.cmd != nil && b.cmd.Process != nil {
-		_ = b.cmd.Process.Kill()
-	}
+type doc struct {
+	text    string
+	version int
 }
 
 type state struct {
-	backend    string
-	args       []string
+	p          *primary
 	rootURI    string
 	initParams json.RawMessage
-	mu         sync.Mutex
-	rev        *backend
-	clientMu   sync.Mutex
+	docMu      sync.Mutex
+	docs       map[string]doc
+	clientOut  io.Writer
+	clientMu   *sync.Mutex
 }
 
-func (s *state) ensureRevision() *backend {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.rev != nil {
-		return s.rev
+type pos struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+
+type rng struct {
+	Start pos `json:"start"`
+	End   pos `json:"end"`
+}
+
+type change struct {
+	Range *rng   `json:"range"`
+	Text  string `json:"text"`
+}
+
+func (s *state) rememberOpen(m *message) {
+	var req struct {
+		Params struct {
+			TextDocument struct {
+				URI     string `json:"uri"`
+				Version int    `json:"version"`
+				Text    string `json:"text"`
+			} `json:"textDocument"`
+		} `json:"params"`
 	}
-	rev, err := startBackend(s.backend, s.args, true)
-	if err != nil {
-		return nil
+	if json.Unmarshal(m.raw, &req) != nil {
+		return
 	}
-	root := s.rootURI
-	if root == "" {
-		root = "file:///tmp"
+	s.docMu.Lock()
+	s.docs[req.Params.TextDocument.URI] = doc{text: req.Params.TextDocument.Text, version: req.Params.TextDocument.Version}
+	s.docMu.Unlock()
+}
+
+func (s *state) rememberChange(m *message) {
+	var req struct {
+		Params struct {
+			TextDocument struct {
+				URI     string `json:"uri"`
+				Version int    `json:"version"`
+			} `json:"textDocument"`
+			ContentChanges []change `json:"contentChanges"`
+		} `json:"params"`
 	}
-	var initResp json.RawMessage
-	if len(s.initParams) > 0 {
-		initResp, err = rev.request("initialize", json.RawMessage(s.initParams))
-	} else {
-		initResp, err = rev.request("initialize", map[string]any{
-			"processId": os.Getpid(),
-			"rootUri":   root,
-			"capabilities": map[string]any{
-				"textDocument": map[string]any{"definition": map[string]any{"linkSupport": false}},
-				"workspace":    map[string]any{"configuration": true, "workspaceFolders": true},
-			},
-			"workspaceFolders": []any{map[string]any{"uri": root, "name": "proxy"}},
-		})
+	if json.Unmarshal(m.raw, &req) != nil {
+		return
 	}
-	fmt.Fprintf(os.Stderr, "[proxy] revision init root=%s resp=%s err=%v\n", root, string(initResp), err)
-	if err != nil {
-		rev.stop()
-		return nil
+	s.docMu.Lock()
+	defer s.docMu.Unlock()
+	d, ok := s.docs[req.Params.TextDocument.URI]
+	if !ok {
+		return
 	}
-	_ = rev.notify("initialized", map[string]any{})
-	s.rev = rev
-	return rev
+	for _, ch := range req.Params.ContentChanges {
+		d.text = applyChange(d.text, ch)
+	}
+	d.version = req.Params.TextDocument.Version
+	s.docs[req.Params.TextDocument.URI] = d
+}
+
+func (s *state) forget(m *message) {
+	var req struct {
+		Params struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(m.raw, &req) != nil {
+		return
+	}
+	s.docMu.Lock()
+	delete(s.docs, req.Params.TextDocument.URI)
+	s.docMu.Unlock()
+}
+
+func offsetFor(u []uint16, p pos) int {
+	line, i := 0, 0
+	for ; i < len(u) && line < p.Line; i++ {
+		if u[i] == '\n' {
+			line++
+		}
+	}
+	if line < p.Line {
+		return len(u)
+	}
+	off := i + p.Character
+	if off > len(u) {
+		return len(u)
+	}
+	return off
+}
+
+func applyChange(text string, ch change) string {
+	if ch.Range == nil {
+		return ch.Text
+	}
+	u := utf16.Encode([]rune(text))
+	start := offsetFor(u, ch.Range.Start)
+	end := offsetFor(u, ch.Range.End)
+	if start > end {
+		start, end = end, start
+	}
+	out := make([]uint16, 0, len(u)-(end-start)+len(ch.Text))
+	out = append(out, u[:start]...)
+	out = append(out, utf16.Encode([]rune(ch.Text))...)
+	out = append(out, u[end:]...)
+	return string(utf16.Decode(out))
 }
 
 type revisionParams struct {
@@ -227,22 +318,48 @@ func (s *state) handleRevision(m *message) {
 		return
 	}
 	p := req.Params
-	fmt.Fprintf(os.Stderr, "[proxy] revision uri=%s textlen=%d position=%s\n", p.TextDocument.URI, len(p.Text), string(p.Position))
-	rev := s.ensureRevision()
-	if rev == nil {
-		s.respond(m.id, nil, "proxy: failed to start revision backend")
+	uri := p.TextDocument.URI
+
+	s.docMu.Lock()
+	d, ok := s.docs[uri]
+	s.docMu.Unlock()
+	if !ok {
+		s.respond(m.id, nil, "proxy: document is not open")
 		return
 	}
-	uri := p.TextDocument.URI
-	fmt.Fprintf(os.Stderr, "[proxy] didOpen uri=%s textlen=%d position=%s\n", uri, len(p.Text), string(p.Position))
-	_ = rev.notify("textDocument/didOpen", map[string]any{
-		"textDocument": map[string]any{"uri": uri, "languageId": "go", "version": 1, "text": p.Text},
-	})
-	resp, err := rev.request("textDocument/definition", map[string]any{
+
+	s.p.supMu.Lock()
+	s.p.supURI = uri
+	s.p.supMu.Unlock()
+	go func(uri string) {
+		time.Sleep(800 * time.Millisecond)
+		s.p.supMu.Lock()
+		if s.p.supURI == uri {
+			s.p.supURI = ""
+		}
+		s.p.supMu.Unlock()
+	}(uri)
+
+	// Swap the primary server's document to HEAD.
+	_ = s.p.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uri}})
+	_ = s.p.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
+		"uri": uri, "languageId": "go", "version": 1, "text": p.Text,
+	}})
+
+	resp, err := s.p.request("textDocument/definition", map[string]any{
 		"textDocument": map[string]any{"uri": uri},
 		"position":     p.Position,
 	})
-	fmt.Fprintf(os.Stderr, "[proxy] definition resp=%s err=%v\n", string(resp), err)
+
+	// Restore the working copy.
+	_ = s.p.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uri}})
+	_ = s.p.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
+		"uri": uri, "languageId": "go", "version": d.version, "text": d.text,
+	}})
+	s.docMu.Lock()
+	s.docs[uri] = d
+	s.docMu.Unlock()
+
 	if err != nil {
 		s.respond(m.id, nil, err.Error())
 		return
@@ -278,7 +395,7 @@ func (s *state) respondRaw(id json.RawMessage, result json.RawMessage, errRaw js
 		obj["result"] = json.RawMessage(result)
 	}
 	s.clientMu.Lock()
-	_ = writeMessage(os.Stdout, marshal(obj))
+	_ = writeMessage(s.clientOut, marshal(obj))
 	s.clientMu.Unlock()
 }
 
@@ -294,24 +411,14 @@ func main() {
 	if *args != "" {
 		backendArgs = strings.Fields(*args)
 	}
-	primary, err := startBackend(*backend, backendArgs, false)
+
+	var clientMu sync.Mutex
+	p, err := startPrimary(*backend, backendArgs, os.Stdout, &clientMu)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	s := &state{backend: *backend, args: backendArgs}
-
-	go func() {
-		for {
-			m, err := readMessage(primary.out)
-			if err != nil {
-				return
-			}
-			s.clientMu.Lock()
-			_ = writeMessage(os.Stdout, m.raw)
-			s.clientMu.Unlock()
-		}
-	}()
+	s := &state{p: p, docs: make(map[string]doc), clientOut: os.Stdout, clientMu: &clientMu}
 
 	r := bufio.NewReader(os.Stdin)
 	for {
@@ -319,7 +426,8 @@ func main() {
 		if err != nil {
 			break
 		}
-		if m.method == "initialize" {
+		switch m.method {
+		case "initialize":
 			var req struct {
 				Params json.RawMessage `json:"params"`
 			}
@@ -329,22 +437,20 @@ func main() {
 				RootURI string `json:"rootUri"`
 			}
 			_ = json.Unmarshal(req.Params, &params)
-			fmt.Fprintf(os.Stderr, "[proxy] initialize root=%s\n", params.RootURI)
 			s.rootURI = params.RootURI
-		}
-		if m.method == "openidea/revisionDefinition" {
-			go s.handleRevision(m)
+		case "textDocument/didOpen":
+			s.rememberOpen(m)
+		case "textDocument/didChange":
+			s.rememberChange(m)
+		case "textDocument/didClose":
+			s.forget(m)
+		case "openidea/revisionDefinition":
+			s.handleRevision(m)
 			continue
 		}
-		primary.mu.Lock()
-		err = writeMessage(primary.in, m.raw)
-		primary.mu.Unlock()
-		if err != nil {
+		if err := p.sendRaw(m.raw); err != nil {
 			break
 		}
 	}
-	primary.stop()
-	s.mu.Lock()
-	s.rev.stop()
-	s.mu.Unlock()
+	p.stop()
 }
