@@ -143,7 +143,7 @@ func daemon(backend string, args []string) (string, *exec.Cmd, error) {
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close()
 
-	cmdArgs := append(append([]string{}, args...), "serve", "-listen", fmt.Sprintf("127.0.0.1:%d", port), "-listen.timeout", "24h")
+	cmdArgs := append(append([]string{}, args...), "serve", "-listen", fmt.Sprintf("127.0.0.1:%d", port), "-listen.timeout", "2m")
 	cmd := exec.Command(backend, cmdArgs...)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -229,18 +229,51 @@ type revisionParams struct {
 	Text     string          `json:"text"`
 }
 
+// runPassthrough forwards the editor's LSP stream verbatim to one backend. The
+// backend answers openidea/revisionDefinition itself (java-analyzer does).
+func runPassthrough(backend string, args []string) {
+	cmd := exec.Command(backend, args...)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	go func() {
+		_, _ = io.Copy(in, os.Stdin)
+		_ = in.Close()
+	}()
+	_, _ = io.Copy(os.Stdout, out)
+	_ = cmd.Process.Kill()
+}
+
 func main() {
 	backend := flag.String("backend", "", "path to the real language server")
 	args := flag.String("args", "", "space-separated arguments for the backend")
 	language := flag.String("language", "go", "languageId for revision documents")
+	passthrough := flag.Bool("passthrough", false, "forward everything to one backend; the server answers the revision request itself")
 	flag.Parse()
 	if *backend == "" {
-		fmt.Fprintln(os.Stderr, "usage: lsp-proxy -backend <command> [-args <args>] [-language <id>]")
+		fmt.Fprintln(os.Stderr, "usage: lsp-proxy -backend <command> [-args <args>] [-language <id>] [-passthrough]")
 		os.Exit(2)
 	}
 	backendArgs := []string{}
 	if *args != "" {
 		backendArgs = strings.Fields(*args)
+	}
+
+	if *passthrough {
+		runPassthrough(*backend, backendArgs)
+		return
 	}
 
 	addr, cmd, err := daemon(*backend, backendArgs)
