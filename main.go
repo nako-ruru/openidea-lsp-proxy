@@ -348,6 +348,14 @@ func main() {
 				}
 				logf("prepare %s %.0fms", p.TextDocument.URI, ms(start))
 				reply(id, nil, "")
+				// Warm the package's analysis in the background: the pane is open,
+				// the first hover or click should not pay it. The revision mutex is
+				// still held, so a click waits for this instead of analysing twice.
+				t0 := time.Now()
+				_, _ = b.request("textDocument/semanticTokens/full", map[string]any{
+					"textDocument": map[string]any{"uri": p.TextDocument.URI},
+				}, 120*time.Second)
+				logf("prepared analysis %s %.0fms", p.TextDocument.URI, ms(t0))
 			}(m.id, req.Params)
 			continue
 		case "openidea/revisionDefinition":
