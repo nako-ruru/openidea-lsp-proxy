@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -98,7 +101,7 @@ type primary struct {
 	clientMu  *sync.Mutex
 	clientOut io.Writer
 	supMu     sync.Mutex
-	supURI    string
+	suppress  map[string]time.Time
 }
 
 func startPrimary(command string, args []string, clientOut io.Writer, clientMu *sync.Mutex) (*primary, error) {
@@ -115,9 +118,32 @@ func startPrimary(command string, args []string, clientOut io.Writer, clientMu *
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	p := &primary{cmd: cmd, in: in, out: bufio.NewReader(out), pending: make(map[string]chan json.RawMessage), clientOut: clientOut, clientMu: clientMu}
+	p := &primary{
+		cmd:       cmd,
+		in:        in,
+		out:       bufio.NewReader(out),
+		pending:   make(map[string]chan json.RawMessage),
+		clientOut: clientOut,
+		clientMu:  clientMu,
+		suppress:  make(map[string]time.Time),
+	}
 	go p.readLoop()
 	return p, nil
+}
+
+// suppressed reports whether the URI's diagnostics are currently the revision's,
+// not the working copy's: during the swap and briefly after the restore.
+func (p *primary) suppressed(uri string) bool {
+	p.supMu.Lock()
+	defer p.supMu.Unlock()
+	until, ok := p.suppress[uri]
+	return ok && time.Now().Before(until)
+}
+
+func (p *primary) suppressUntil(uri string, d time.Duration) {
+	p.supMu.Lock()
+	p.suppress[uri] = time.Now().Add(d)
+	p.supMu.Unlock()
 }
 
 func (p *primary) readLoop() {
@@ -146,10 +172,7 @@ func (p *primary) readLoop() {
 				} `json:"textDocument"`
 			}
 			_ = json.Unmarshal(m.raw, &params)
-			p.supMu.Lock()
-			sup := p.supURI
-			p.supMu.Unlock()
-			if sup != "" && params.TextDocument.URI == sup {
+			if p.suppressed(params.TextDocument.URI) {
 				continue
 			}
 		}
@@ -200,29 +223,123 @@ type doc struct {
 	version int
 }
 
+type run struct {
+	waiters []json.RawMessage
+	resp    json.RawMessage
+	err     string
+	done    chan struct{}
+}
+
+type queuedMsg struct {
+	raw    []byte
+	method string
+}
+
 type state struct {
 	p          *primary
 	rootURI    string
 	initParams json.RawMessage
-	docMu      sync.Mutex
-	docs       map[string]doc
-	clientOut  io.Writer
-	clientMu   *sync.Mutex
+	language   string
+
+	docMu sync.Mutex
+	docs  map[string]doc
+	// versions is the last version the server has seen for a URI. The proxy
+	// owns it: a revision swap and every client change go through it, so the
+	// server never sees a version it already passed (which it would ignore).
+	versions map[string]int
+
+	uriMu    sync.Mutex
+	locks    map[string]*sync.Mutex
+	queued   map[string][]queuedMsg
+	swapping map[string]bool
+
+	runMu    sync.Mutex
+	inflight map[string]*run
+
+	clientOut io.Writer
+	clientMu  *sync.Mutex
 }
 
-type pos struct {
-	Line      int `json:"line"`
-	Character int `json:"character"`
+func (s *state) lockFor(uri string) *sync.Mutex {
+	s.uriMu.Lock()
+	defer s.uriMu.Unlock()
+	l, ok := s.locks[uri]
+	if !ok {
+		l = &sync.Mutex{}
+		s.locks[uri] = l
+	}
+	return l
 }
 
-type rng struct {
-	Start pos `json:"start"`
-	End   pos `json:"end"`
+func uriOf(m *message) string {
+	var req struct {
+		Params struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(m.raw, &req) != nil {
+		return ""
+	}
+	return req.Params.TextDocument.URI
 }
 
-type change struct {
-	Range *rng   `json:"range"`
-	Text  string `json:"text"`
+// withVersion rewrites a didOpen/didChange version to one the server has not
+// seen yet. gopls drops changes whose version is not newer than the document's,
+// so a swap that bumps the version would otherwise make every later edit from
+// the editor disappear.
+func (s *state) withVersion(raw []byte) []byte {
+	var msg map[string]json.RawMessage
+	if json.Unmarshal(raw, &msg) != nil {
+		return raw
+	}
+	var params map[string]json.RawMessage
+	if json.Unmarshal(msg["params"], &params) != nil {
+		return raw
+	}
+	var td map[string]json.RawMessage
+	if json.Unmarshal(params["textDocument"], &td) != nil {
+		return raw
+	}
+	var uri string
+	if json.Unmarshal(td["uri"], &uri) != nil || uri == "" {
+		return raw
+	}
+	var clientVersion int
+	_ = json.Unmarshal(td["version"], &clientVersion)
+
+	s.docMu.Lock()
+	v := s.versions[uri] + 1
+	if clientVersion > v {
+		v = clientVersion
+	}
+	s.versions[uri] = v
+	s.docMu.Unlock()
+
+	td["version"] = json.RawMessage(strconv.Itoa(v))
+	params["textDocument"] = json.RawMessage(marshal(td))
+	msg["params"] = json.RawMessage(marshal(params))
+	return marshal(msg)
+}
+
+func (s *state) forward(raw []byte, method string) error {
+	if method == "textDocument/didOpen" || method == "textDocument/didChange" {
+		raw = s.withVersion(raw)
+	}
+	return s.p.sendRaw(raw)
+}
+
+func (s *state) sendChange(uri, text string) int {
+	s.docMu.Lock()
+	v := s.versions[uri] + 1
+	s.versions[uri] = v
+	s.docMu.Unlock()
+	_ = s.p.notify("textDocument/didChange", map[string]any{
+		"textDocument":   map[string]any{"uri": uri, "version": v},
+		"contentChanges": []any{map[string]any{"text": text}},
+	})
+	return v
 }
 
 func (s *state) rememberOpen(m *message) {
@@ -240,6 +357,9 @@ func (s *state) rememberOpen(m *message) {
 	}
 	s.docMu.Lock()
 	s.docs[req.Params.TextDocument.URI] = doc{text: req.Params.TextDocument.Text, version: req.Params.TextDocument.Version}
+	if req.Params.TextDocument.Version > s.versions[req.Params.TextDocument.URI] {
+		s.versions[req.Params.TextDocument.URI] = req.Params.TextDocument.Version
+	}
 	s.docMu.Unlock()
 }
 
@@ -280,8 +400,10 @@ func (s *state) forget(m *message) {
 	if json.Unmarshal(m.raw, &req) != nil {
 		return
 	}
+	uri := req.Params.TextDocument.URI
 	s.docMu.Lock()
-	delete(s.docs, req.Params.TextDocument.URI)
+	delete(s.docs, uri)
+	delete(s.versions, uri)
 	s.docMu.Unlock()
 }
 
@@ -337,54 +459,101 @@ func (s *state) handleRevision(m *message) {
 	}
 	p := req.Params
 	uri := p.TextDocument.URI
-
-	s.docMu.Lock()
-	d, ok := s.docs[uri]
-	s.docMu.Unlock()
-	if !ok {
-		s.respond(m.id, nil, "proxy: document is not open")
+	if uri == "" {
+		s.respond(m.id, nil, "proxy: no document URI")
 		return
 	}
+	sum := sha256.Sum256([]byte(p.TextDocument.URI + "|" + string(p.Position) + "|" + p.Text))
+	key := hex.EncodeToString(sum[:])
 
-	s.p.supMu.Lock()
-	s.p.supURI = uri
-	s.p.supMu.Unlock()
-	go func(uri string) {
-		time.Sleep(800 * time.Millisecond)
-		s.p.supMu.Lock()
-		if s.p.supURI == uri {
-			s.p.supURI = ""
-		}
-		s.p.supMu.Unlock()
-	}(uri)
+	s.runMu.Lock()
+	if r, ok := s.inflight[key]; ok {
+		r.waiters = append(r.waiters, m.id)
+		s.runMu.Unlock()
+		return
+	}
+	r := &run{done: make(chan struct{})}
+	s.inflight[key] = r
+	s.runMu.Unlock()
 
-	// Swap the primary server's document to HEAD with a full-text didChange.
+	go s.runRevision(r, key, uri, p.Position, p.Text, m.id)
+}
+
+func (s *state) runRevision(r *run, key, uri string, position json.RawMessage, head string, clientID json.RawMessage) {
+	defer func() {
+		s.runMu.Lock()
+		delete(s.inflight, key)
+		s.runMu.Unlock()
+		close(r.done)
+	}()
+
+	lock := s.lockFor(uri)
+	lock.Lock()
+
+	s.uriMu.Lock()
+	s.swapping[uri] = true
+	s.uriMu.Unlock()
+	s.p.suppressUntil(uri, 10*time.Minute)
+
 	start := time.Now()
-	logf("revision start uri=%s head_len=%d", uri, len(p.Text))
-	_ = s.p.notify("textDocument/didChange", map[string]any{
-		"textDocument":  map[string]any{"uri": uri, "version": d.version + 1},
-		"contentChanges": []any{map[string]any{"text": p.Text}},
-	})
-	logf("HEAD didChange sent %.1fms", time.Since(start).Seconds()*1000)
+	s.docMu.Lock()
+	d, open := s.docs[uri]
+	s.docMu.Unlock()
+
+	logf("revision start uri=%s head_len=%d open=%v", uri, len(head), open)
+	if open {
+		s.sendChange(uri, head)
+	} else {
+		_ = s.p.notify("textDocument/didOpen", map[string]any{
+			"textDocument": map[string]any{"uri": uri, "languageId": s.language, "version": 1, "text": head},
+		})
+		s.docMu.Lock()
+		s.versions[uri] = 1
+		s.docMu.Unlock()
+	}
+	logf("HEAD change sent %.1fms", ms(start))
 
 	resp, err := s.p.request("textDocument/definition", map[string]any{
 		"textDocument": map[string]any{"uri": uri},
-		"position":     p.Position,
+		"position":     position,
 	})
-	logf("definition returned %.1fms err=%v", time.Since(start).Seconds()*1000, err)
+	logf("definition returned %.1fms err=%v", ms(start), err)
 
-	// Restore the working copy.
-	_ = s.p.notify("textDocument/didChange", map[string]any{
-		"textDocument":  map[string]any{"uri": uri, "version": d.version + 2},
-		"contentChanges": []any{map[string]any{"text": d.text}},
-	})
-	logf("restore sent %.1fms", time.Since(start).Seconds()*1000)
-	s.docMu.Lock()
-	s.docs[uri] = d
-	s.docMu.Unlock()
+	// Restore the working copy (its latest text: edits made during the swap are
+	// queued and already applied to the tracked document) before any queued
+	// client message reaches the server.
+	if open {
+		s.docMu.Lock()
+		latest := s.docs[uri].text
+		s.docMu.Unlock()
+		s.sendChange(uri, latest)
+	} else {
+		_ = s.p.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uri}})
+	}
+	s.p.suppressUntil(uri, 700*time.Millisecond)
+	logf("restore sent %.1fms", ms(start))
+
+	s.uriMu.Lock()
+	s.swapping[uri] = false
+	pending := s.queued[uri]
+	delete(s.queued, uri)
+	s.uriMu.Unlock()
+	for _, q := range pending {
+		if err := s.forward(q.raw, q.method); err != nil {
+			break
+		}
+	}
+	if len(pending) > 0 {
+		logf("flushed %d queued messages for %s at %.1fms", len(pending), uri, ms(start))
+	}
+	lock.Unlock()
 
 	if err != nil {
-		s.respond(m.id, nil, err.Error())
+		r.err = err.Error()
+		s.respond(clientID, nil, r.err)
+		for _, id := range r.waiters {
+			s.respond(id, nil, r.err)
+		}
 		return
 	}
 	var parsed struct {
@@ -393,11 +562,21 @@ func (s *state) handleRevision(m *message) {
 	}
 	_ = json.Unmarshal(resp, &parsed)
 	if len(parsed.Error) > 0 {
-		s.respondRaw(m.id, nil, parsed.Error)
+		r.err = string(parsed.Error)
+		s.respondRaw(clientID, nil, parsed.Error)
+		for _, id := range r.waiters {
+			s.respondRaw(id, nil, parsed.Error)
+		}
 		return
 	}
-	s.respondRaw(m.id, parsed.Result, nil)
+	r.resp = parsed.Result
+	s.respondRaw(clientID, parsed.Result, nil)
+	for _, id := range r.waiters {
+		s.respondRaw(id, parsed.Result, nil)
+	}
 }
+
+func ms(t time.Time) float64 { return time.Since(t).Seconds() * 1000 }
 
 func (s *state) respond(id json.RawMessage, result any, errText string) {
 	if errText != "" {
@@ -425,9 +604,10 @@ func (s *state) respondRaw(id json.RawMessage, result json.RawMessage, errRaw js
 func main() {
 	backend := flag.String("backend", "", "path to the real language server")
 	args := flag.String("args", "", "space-separated arguments for the backend")
+	language := flag.String("language", "go", "languageId for revision documents")
 	flag.Parse()
 	if *backend == "" {
-		fmt.Fprintln(os.Stderr, "usage: lsp-proxy -backend <command> [-args <args>]")
+		fmt.Fprintln(os.Stderr, "usage: lsp-proxy -backend <command> [-args <args>] [-language <id>]")
 		os.Exit(2)
 	}
 	backendArgs := []string{}
@@ -441,7 +621,18 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	s := &state{p: p, docs: make(map[string]doc), clientOut: os.Stdout, clientMu: &clientMu}
+	s := &state{
+		p:         p,
+		language:  *language,
+		docs:      make(map[string]doc),
+		versions:  make(map[string]int),
+		locks:     make(map[string]*sync.Mutex),
+		queued:    make(map[string][]queuedMsg),
+		swapping:  make(map[string]bool),
+		inflight:  make(map[string]*run),
+		clientOut: os.Stdout,
+		clientMu:  &clientMu,
+	}
 
 	r := bufio.NewReader(os.Stdin)
 	for {
@@ -471,7 +662,36 @@ func main() {
 			s.handleRevision(m)
 			continue
 		}
-		if err := p.sendRaw(m.raw); err != nil {
+
+		// A client message for the document whose text is currently HEAD waits
+		// until the working copy is restored; everything else goes straight on,
+		// so one slow revision never stalls the editor.
+		if uri := uriOf(m); uri != "" {
+			lock := s.lockFor(uri)
+			if lock.TryLock() {
+				err = s.forward(m.raw, m.method)
+				lock.Unlock()
+			} else {
+				s.uriMu.Lock()
+				swapping := s.swapping[uri]
+				if swapping {
+					s.queued[uri] = append(s.queued[uri], queuedMsg{raw: m.raw, method: m.method})
+				}
+				s.uriMu.Unlock()
+				if !swapping {
+					// The swap is restoring right now: one short wait, then in order.
+					lock.Lock()
+					err = s.forward(m.raw, m.method)
+					lock.Unlock()
+				}
+			}
+			if err != nil {
+				break
+			}
+			continue
+		}
+
+		if err := s.forward(m.raw, m.method); err != nil {
 			break
 		}
 	}
