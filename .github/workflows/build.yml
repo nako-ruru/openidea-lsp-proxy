@@ -1,0 +1,22 @@
+name: Build LSP proxy
+
+on: push
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+      - run: go build -o lsp-proxy.exe .
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: lsp-proxy
+          name: LSP proxy spike
+          prerelease: true
+          files: lsp-proxy.exe
