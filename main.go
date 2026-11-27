@@ -77,7 +77,7 @@ type backend struct {
 	pending map[int]chan json.RawMessage
 }
 
-func startBackend(command string, args []string) (*backend, error) {
+func startBackend(command string, args []string, internal bool) (*backend, error) {
 	cmd := exec.Command(command, args...)
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -92,7 +92,9 @@ func startBackend(command string, args []string) (*backend, error) {
 		return nil, err
 	}
 	b := &backend{cmd: cmd, in: in, out: bufio.NewReader(out), pending: make(map[int]chan json.RawMessage)}
-	go b.readLoop()
+	if internal {
+		go b.readLoop()
+	}
 	return b, nil
 }
 
@@ -175,7 +177,7 @@ func (s *state) ensureRevision() *backend {
 	if s.rev != nil {
 		return s.rev
 	}
-	rev, err := startBackend(s.backend, s.args)
+	rev, err := startBackend(s.backend, s.args, true)
 	if err != nil {
 		return nil
 	}
@@ -279,7 +281,7 @@ func main() {
 	if *args != "" {
 		backendArgs = strings.Fields(*args)
 	}
-	primary, err := startBackend(*backend, backendArgs)
+	primary, err := startBackend(*backend, backendArgs, false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
