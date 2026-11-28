@@ -88,6 +88,7 @@ type swapState struct {
 	pending  map[string]*revReq
 	running  map[string]bool
 	head     map[string]*headState
+	warm     map[string]bool
 
 	cacheMu sync.Mutex
 	cache   map[string]json.RawMessage
@@ -568,8 +569,16 @@ func (s *swapState) clearHead(uri string) {
 // first probe arrives, and an empty answer would otherwise be cached as "no
 // target" until the diff is reopened.
 func (s *swapState) requestDefinitionRetrying(uri string, position json.RawMessage) (json.RawMessage, error) {
+	// Retries are for a cold project (import still running). Once this file has
+	// answered a real definition, an empty answer is the truth.
+	attempts := 3
+	s.uriMu.Lock()
+	if s.warm[uri] {
+		attempts = 1
+	}
+	s.uriMu.Unlock()
 	var last json.RawMessage
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
 		resp, err := s.peer.request("textDocument/definition", map[string]any{
 			"textDocument": map[string]any{"uri": uri},
 			"position":     position,
@@ -584,9 +593,12 @@ func (s *swapState) requestDefinitionRetrying(uri string, position json.RawMessa
 		}
 		_ = json.Unmarshal(resp, &parsed)
 		if len(parsed.Error) > 0 || (len(parsed.Result) > 0 && string(parsed.Result) != "null") {
+			s.uriMu.Lock()
+			s.warm[uri] = true
+			s.uriMu.Unlock()
 			return resp, nil
 		}
-		if attempt < 2 {
+		if attempt < attempts-1 {
 			time.Sleep(400 * time.Millisecond)
 		}
 	}
@@ -624,6 +636,7 @@ func runSwap(backend string, args []string, language string) {
 		pending:  make(map[string]*revReq),
 		running:  make(map[string]bool),
 		head:     make(map[string]*headState),
+		warm:     make(map[string]bool),
 		cache:    make(map[string]json.RawMessage),
 	}
 
