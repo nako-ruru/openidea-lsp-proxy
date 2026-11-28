@@ -87,6 +87,7 @@ type swapState struct {
 	suppress map[string]time.Time
 	pending  map[string]*revReq
 	running  map[string]bool
+	head     map[string]*headState
 
 	cacheMu sync.Mutex
 	cache   map[string]json.RawMessage
@@ -396,6 +397,7 @@ func (s *swapState) runRevision(uri string, id json.RawMessage, p revisionParams
 	s.cacheMu.Lock()
 	if cached, ok := s.cache[key]; ok {
 		s.cacheMu.Unlock()
+		logf("cache %s pos=%s", uri, posLog(p.Position))
 		s.replyRaw(id, cached, nil)
 		return
 	}
@@ -411,66 +413,155 @@ func (s *swapState) runRevision(uri string, id json.RawMessage, p revisionParams
 	s.uriMu.Unlock()
 	s.suppressFor(uri, 10*time.Minute)
 
-	text, open := s.docText(uri)
-	if open {
-		s.sendChange(uri, p.Text)
-	} else {
-		_ = s.peer.notify("textDocument/didOpen", map[string]any{
-			"textDocument": map[string]any{"uri": uri, "languageId": s.language, "version": 1, "text": p.Text},
-		})
-		s.docMu.Lock()
-		s.versions[uri] = 1
-		s.docMu.Unlock()
+	sum := sha256.Sum256([]byte(p.Text))
+	headHash := hex.EncodeToString(sum[:])
+
+	_, open := s.docText(uri)
+	s.uriMu.Lock()
+	cur := s.head[uri]
+	s.uriMu.Unlock()
+	if cur == nil || cur.hash != headHash {
+		if open {
+			s.sendChange(uri, p.Text)
+		} else {
+			_ = s.peer.notify("textDocument/didOpen", map[string]any{
+				"textDocument": map[string]any{"uri": uri, "languageId": s.language, "version": 1, "text": p.Text},
+			})
+			s.docMu.Lock()
+			s.versions[uri] = 1
+			s.docMu.Unlock()
+		}
+		s.setHead(uri, headHash)
 	}
-	_ = text
 
 	resp, err := s.requestDefinitionRetrying(uri, p.Position)
 	definition := time.Since(start)
-
-	// Restore the working copy (its latest text: edits during the swap are
-	// queued and already reflected in the tracked document).
-	if open {
-		latest, _ := s.docText(uri)
-		s.sendChange(uri, latest)
-	} else {
-		_ = s.peer.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uri}})
-	}
-	s.suppressFor(uri, 700*time.Millisecond)
 
 	s.uriMu.Lock()
 	s.swapping[uri] = false
 	queued := s.queued[uri]
 	delete(s.queued, uri)
 	s.uriMu.Unlock()
-	for _, q := range queued {
-		_ = s.peer.write(q.raw)
-	}
+
 	logf("swap %s pos=%s definition %.0fms total %.0fms queued=%d", uri, posLog(p.Position), definition.Seconds()*1000, time.Since(start).Seconds()*1000, len(queued))
 
 	if err != nil {
 		s.reply(id, nil, err.Error())
-		return
-	}
-	var parsed struct {
-		Result json.RawMessage `json:"result"`
-		Error  json.RawMessage `json:"error"`
-	}
-	_ = json.Unmarshal(resp, &parsed)
-	if len(parsed.Error) > 0 {
-		s.replyRaw(id, nil, parsed.Error)
-		return
-	}
-	// An empty answer is not a stable fact: the server may still be importing the
-	// project. Cache only real targets, so the next probe asks again.
-	if len(parsed.Result) > 0 && string(parsed.Result) != "null" {
-		s.cacheMu.Lock()
-		if len(s.cache) > 512 {
-			s.cache = make(map[string]json.RawMessage)
+	} else {
+		var parsed struct {
+			Result json.RawMessage `json:"result"`
+			Error  json.RawMessage `json:"error"`
 		}
-		s.cache[key] = parsed.Result
-		s.cacheMu.Unlock()
+		_ = json.Unmarshal(resp, &parsed)
+		if len(parsed.Error) > 0 {
+			s.replyRaw(id, nil, parsed.Error)
+		} else {
+			// An empty answer is not a stable fact: the server may still be
+			// importing the project. Cache only real targets.
+			if len(parsed.Result) > 0 && string(parsed.Result) != "null" {
+				s.cacheMu.Lock()
+				if len(s.cache) > 512 {
+					s.cache = make(map[string]json.RawMessage)
+				}
+				s.cache[key] = parsed.Result
+				s.cacheMu.Unlock()
+			}
+			s.replyRaw(id, parsed.Result, nil)
+		}
 	}
-	s.replyRaw(id, parsed.Result, nil)
+
+	// A working-copy message arrived during the swap: it needs the working copy,
+	// so restore before forwarding it. Otherwise keep HEAD warm.
+	if len(queued) > 0 {
+		s.restoreLocked(uri)
+		for _, q := range queued {
+			_ = s.peer.write(q.raw)
+		}
+	} else {
+		s.armIdle(uri)
+	}
+}
+
+type headState struct {
+	hash  string
+	timer *time.Timer
+}
+
+// setHead records that the backend's document for `uri` is the revision text.
+func (s *swapState) setHead(uri, hash string) {
+	s.uriMu.Lock()
+	old := s.head[uri]
+	s.head[uri] = &headState{hash: hash}
+	s.uriMu.Unlock()
+	if old != nil && old.timer != nil {
+		old.timer.Stop()
+	}
+}
+
+// restoreLocked puts the working copy back into the backend: the caller holds
+// the URI's lock, so no client message can interleave.
+func (s *swapState) restoreLocked(uri string) {
+	s.uriMu.Lock()
+	h := s.head[uri]
+	s.head[uri] = nil
+	s.uriMu.Unlock()
+	if h == nil {
+		return
+	}
+	if h.timer != nil {
+		h.timer.Stop()
+	}
+	if text, open := s.docText(uri); open {
+		s.sendChange(uri, text)
+	} else {
+		_ = s.peer.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uri}})
+	}
+	s.suppressFor(uri, 700*time.Millisecond)
+}
+
+// restoreFor restores a URI that is currently a revision before a working-copy
+// message is forwarded.
+func (s *swapState) restoreFor(uri string) {
+	s.uriMu.Lock()
+	head := s.head[uri] != nil
+	s.uriMu.Unlock()
+	if !head {
+		return
+	}
+	lock := s.lockFor(uri)
+	lock.Lock()
+	s.restoreLocked(uri)
+	lock.Unlock()
+}
+
+// armIdle restores the working copy after a quiet spell, so a pane left on a
+// revision does not keep the editor's document swapped forever.
+func (s *swapState) armIdle(uri string) {
+	s.uriMu.Lock()
+	h := s.head[uri]
+	s.uriMu.Unlock()
+	if h == nil {
+		return
+	}
+	if h.timer != nil {
+		h.timer.Stop()
+	}
+	h.timer = time.AfterFunc(30*time.Second, func() {
+		lock := s.lockFor(uri)
+		lock.Lock()
+		s.restoreLocked(uri)
+		lock.Unlock()
+	})
+}
+
+func (s *swapState) clearHead(uri string) {
+	s.uriMu.Lock()
+	h := s.head[uri]
+	delete(s.head, uri)
+	s.uriMu.Unlock()
+	if h != nil && h.timer != nil {
+		h.timer.Stop()
+	}
 }
 
 // requestDefinitionRetrying asks for the definition and, while the answer is
@@ -533,6 +624,7 @@ func runSwap(backend string, args []string, language string) {
 		suppress: make(map[string]time.Time),
 		pending:  make(map[string]*revReq),
 		running:  make(map[string]bool),
+		head:     make(map[string]*headState),
 		cache:    make(map[string]json.RawMessage),
 	}
 
@@ -620,6 +712,19 @@ func runSwap(backend string, args []string, language string) {
 		}
 
 		if uri := uriOf(m); uri != "" {
+			// The backend holds the revision text: a working-copy message needs
+			// the working copy back first (unless a swap is running, whose queue
+			// restores before flushing).
+			if m.method == "textDocument/didClose" {
+				s.clearHead(uri)
+			} else {
+				s.uriMu.Lock()
+				swapping := s.swapping[uri]
+				s.uriMu.Unlock()
+				if !swapping {
+					s.restoreFor(uri)
+				}
+			}
 			lock := s.lockFor(uri)
 			if lock.TryLock() {
 				err = peer.write(raw)
