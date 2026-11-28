@@ -85,6 +85,8 @@ type swapState struct {
 	queued   map[string][]queuedMsg
 	swapping map[string]bool
 	suppress map[string]time.Time
+	pending  map[string]*revReq
+	running  map[string]bool
 
 	cacheMu sync.Mutex
 	cache   map[string]json.RawMessage
@@ -334,8 +336,14 @@ func (s *swapState) reply(id json.RawMessage, result any, errText string) {
 	s.replyRaw(id, marshal(result), nil)
 }
 
-// handleRevision swaps the backend's document to the revision text, asks for
-// the definition, and always restores the working copy before returning.
+type revReq struct {
+	id json.RawMessage
+	p  revisionParams
+}
+
+// handleRevision debounces a file's revision requests: a burst of probes while
+// the cursor sweeps keeps only the latest, so one analysis serves it instead of
+// one swap per word.
 func (s *swapState) handleRevision(id json.RawMessage, p revisionParams) {
 	key := revisionKey(p.TextDocument.URI, p.Position, p.Text)
 	s.cacheMu.Lock()
@@ -348,6 +356,51 @@ func (s *swapState) handleRevision(id json.RawMessage, p revisionParams) {
 	s.cacheMu.Unlock()
 
 	uri := p.TextDocument.URI
+	s.uriMu.Lock()
+	if old := s.pending[uri]; old != nil {
+		s.reply(old.id, nil, "proxy: superseded")
+	}
+	s.pending[uri] = &revReq{id: id, p: p}
+	start := !s.running[uri]
+	if start {
+		s.running[uri] = true
+	}
+	s.uriMu.Unlock()
+	if start {
+		go s.drain(uri)
+	}
+}
+
+// drain waits out the cursor's movement, then runs the latest pending request
+// and repeats while new ones arrive.
+func (s *swapState) drain(uri string) {
+	for {
+		time.Sleep(100 * time.Millisecond)
+		s.uriMu.Lock()
+		cur := s.pending[uri]
+		s.pending[uri] = nil
+		if cur == nil {
+			s.running[uri] = false
+			s.uriMu.Unlock()
+			return
+		}
+		s.uriMu.Unlock()
+		s.runRevision(uri, cur.id, cur.p)
+	}
+}
+
+// runRevision swaps the backend's document to the revision text, asks for the
+// definition, and always restores the working copy before returning.
+func (s *swapState) runRevision(uri string, id json.RawMessage, p revisionParams) {
+	key := revisionKey(uri, p.Position, p.Text)
+	s.cacheMu.Lock()
+	if cached, ok := s.cache[key]; ok {
+		s.cacheMu.Unlock()
+		s.replyRaw(id, cached, nil)
+		return
+	}
+	s.cacheMu.Unlock()
+
 	lock := s.lockFor(uri)
 	lock.Lock()
 	defer lock.Unlock()
@@ -478,6 +531,8 @@ func runSwap(backend string, args []string, language string) {
 		queued:   make(map[string][]queuedMsg),
 		swapping: make(map[string]bool),
 		suppress: make(map[string]time.Time),
+		pending:  make(map[string]*revReq),
+		running:  make(map[string]bool),
 		cache:    make(map[string]json.RawMessage),
 	}
 
