@@ -425,10 +425,7 @@ func main() {
 					reply(id, nil, err.Error())
 					return
 				}
-				resp, err := b.request("textDocument/definition", map[string]any{
-					"textDocument": map[string]any{"uri": p.TextDocument.URI},
-					"position":     p.Position,
-				}, 120*time.Second)
+				resp, err := requestDefinitionRetrying(b, p.TextDocument.URI, p.Position)
 				if err != nil {
 					logf("revision definition: %v", err)
 					reply(id, nil, err.Error())
@@ -457,6 +454,36 @@ func main() {
 }
 
 func ms(t time.Time) float64 { return time.Since(t).Seconds() * 1000 }
+
+// requestDefinitionRetrying asks for the definition and, while the answer is
+// empty, asks again: the server may still be loading the package when the first
+// probe arrives, and an empty answer would be cached as "no target" by the
+// editor until the diff is reopened.
+func requestDefinitionRetrying(b *lspConn, uri string, position json.RawMessage) (json.RawMessage, error) {
+	var last json.RawMessage
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err := b.request("textDocument/definition", map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     position,
+		}, 120*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		last = resp
+		var parsed struct {
+			Result json.RawMessage `json:"result"`
+			Error  json.RawMessage `json:"error"`
+		}
+		_ = json.Unmarshal(resp, &parsed)
+		if len(parsed.Error) > 0 || (len(parsed.Result) > 0 && string(parsed.Result) != "null") {
+			return resp, nil
+		}
+		if attempt < 2 {
+			time.Sleep(400 * time.Millisecond)
+		}
+	}
+	return last, nil
+}
 
 var clientOutMu sync.Mutex
 

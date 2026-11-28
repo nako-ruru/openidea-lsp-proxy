@@ -361,10 +361,7 @@ func (s *swapState) handleRevision(id json.RawMessage, p revisionParams) {
 	}
 	_ = text
 
-	resp, err := s.peer.request("textDocument/definition", map[string]any{
-		"textDocument": map[string]any{"uri": uri},
-		"position":     p.Position,
-	}, 120*time.Second)
+	resp, err := s.requestDefinitionRetrying(uri, p.Position)
 	definition := time.Since(start)
 
 	// Restore the working copy (its latest text: edits during the swap are
@@ -411,6 +408,36 @@ func (s *swapState) handleRevision(id json.RawMessage, p revisionParams) {
 		s.cacheMu.Unlock()
 	}
 	s.replyRaw(id, parsed.Result, nil)
+}
+
+// requestDefinitionRetrying asks for the definition and, while the answer is
+// empty, asks again: the server may still be importing the project when the
+// first probe arrives, and an empty answer would otherwise be cached as "no
+// target" until the diff is reopened.
+func (s *swapState) requestDefinitionRetrying(uri string, position json.RawMessage) (json.RawMessage, error) {
+	var last json.RawMessage
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err := s.peer.request("textDocument/definition", map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     position,
+		}, 120*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		last = resp
+		var parsed struct {
+			Result json.RawMessage `json:"result"`
+			Error  json.RawMessage `json:"error"`
+		}
+		_ = json.Unmarshal(resp, &parsed)
+		if len(parsed.Error) > 0 || (len(parsed.Result) > 0 && string(parsed.Result) != "null") {
+			return resp, nil
+		}
+		if attempt < 2 {
+			time.Sleep(400 * time.Millisecond)
+		}
+	}
+	return last, nil
 }
 
 func runSwap(backend string, args []string, language string) {
