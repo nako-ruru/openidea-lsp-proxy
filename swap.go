@@ -400,12 +400,16 @@ func (s *swapState) handleRevision(id json.RawMessage, p revisionParams) {
 		s.replyRaw(id, nil, parsed.Error)
 		return
 	}
-	s.cacheMu.Lock()
-	if len(s.cache) > 512 {
-		s.cache = make(map[string]json.RawMessage)
+	// An empty answer is not a stable fact: the server may still be importing the
+	// project. Cache only real targets, so the next probe asks again.
+	if len(parsed.Result) > 0 && string(parsed.Result) != "null" {
+		s.cacheMu.Lock()
+		if len(s.cache) > 512 {
+			s.cache = make(map[string]json.RawMessage)
+		}
+		s.cache[key] = parsed.Result
+		s.cacheMu.Unlock()
 	}
-	s.cache[key] = parsed.Result
-	s.cacheMu.Unlock()
 	s.replyRaw(id, parsed.Result, nil)
 }
 
