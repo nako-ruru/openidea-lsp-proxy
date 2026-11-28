@@ -302,6 +302,15 @@ func revisionKey(uri string, position json.RawMessage, text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// posLog is a request position for the log, short enough to scan by eye.
+func posLog(position json.RawMessage) string {
+	var p pos
+	if json.Unmarshal(position, &p) == nil {
+		return fmt.Sprintf("%d:%d", p.Line, p.Character)
+	}
+	return string(position)
+}
+
 func (s *swapState) replyRaw(id json.RawMessage, result json.RawMessage, errRaw json.RawMessage) {
 	obj := map[string]any{"jsonrpc": "2.0"}
 	if len(id) > 0 {
@@ -332,6 +341,7 @@ func (s *swapState) handleRevision(id json.RawMessage, p revisionParams) {
 	s.cacheMu.Lock()
 	if cached, ok := s.cache[key]; ok {
 		s.cacheMu.Unlock()
+		logf("cache %s pos=%s", p.TextDocument.URI, posLog(p.Position))
 		s.replyRaw(id, cached, nil)
 		return
 	}
@@ -382,7 +392,7 @@ func (s *swapState) handleRevision(id json.RawMessage, p revisionParams) {
 	for _, q := range queued {
 		_ = s.peer.write(q.raw)
 	}
-	logf("swap %s definition %.0fms total %.0fms queued=%d", uri, definition.Seconds()*1000, time.Since(start).Seconds()*1000, len(queued))
+	logf("swap %s pos=%s definition %.0fms total %.0fms queued=%d", uri, posLog(p.Position), definition.Seconds()*1000, time.Since(start).Seconds()*1000, len(queued))
 
 	if err != nil {
 		s.reply(id, nil, err.Error())
