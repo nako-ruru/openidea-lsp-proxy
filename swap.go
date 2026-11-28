@@ -376,7 +376,6 @@ func (s *swapState) handleRevision(id json.RawMessage, p revisionParams) {
 // and repeats while new ones arrive.
 func (s *swapState) drain(uri string) {
 	for {
-		time.Sleep(100 * time.Millisecond)
 		s.uriMu.Lock()
 		cur := s.pending[uri]
 		s.pending[uri] = nil
